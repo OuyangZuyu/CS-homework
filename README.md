@@ -1,7 +1,6 @@
 # 课堂实时英中同传 · Team 7
 
 西湖大学《计算机和程序设计基础A》期末项目 · 期末进度
-Team 7：Hanwen Shi、Zuyu Ouyang、Chuan Shan
 
 把英文讲座实时变成「英文 + 中文」双语字幕：麦克风 / WAV → 本地 Faster-Whisper 断句识别 →
 学校 LLM 网关流式翻译 → 终端或浏览器 WebSocket 字幕。三段之间的接缝是文本，所以每一段都能
