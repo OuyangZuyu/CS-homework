@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+/项目资料/models/
+/项目资料/room_tests/
+/项目资料/transcripts/

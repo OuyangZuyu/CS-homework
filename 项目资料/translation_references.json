@@ -1,0 +1,8 @@
+[
+  {"id":"gradient","en":"Gradient descent updates the parameters in the direction opposite to the gradient.","zh":["梯度下降沿梯度的反方向更新参数。","梯度下降法沿着与梯度相反的方向更新参数。"]},
+  {"id":"negation","en":"A large training set does not guarantee that the model will generalize well.","zh":["训练集很大并不能保证模型能够很好地泛化。","大量训练数据并不能保证模型具有良好的泛化能力。"]},
+  {"id":"numbers","en":"The error rate fell from 12 percent to 8 percent, a drop of 4 percentage points.","zh":["错误率从12%降到8%，下降了4个百分点。","错误率由百分之十二降至百分之八，降低了四个百分点。"]},
+  {"id":"condition","en":"If the queue is full, discard the oldest audio block before adding the new one.","zh":["如果队列已满，先丢弃最旧的音频块，再加入新的音频块。","队列满时，先丢掉最早进入队列的音频块，再加入新块。"]},
+  {"id":"contrast","en":"The microphone captures audio continuously, while the model processes one segment at a time.","zh":["麦克风持续采集音频，而模型每次处理一个音频片段。","麦克风连续录音，模型则逐段处理。"]},
+  {"id":"exception","en":"Retry only when the failure is temporary, such as when the service is busy.","zh":["只有在故障是暂时性的情况下才重试，例如服务繁忙时。","仅在服务繁忙等临时故障发生时重试。"]}
+]

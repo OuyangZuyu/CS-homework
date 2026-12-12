@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<!--
+  浏览器字幕界面（课堂同传）
+
+  阶段三的 WebSocket 界面已并入源码：服务端是 stage3_web.py，
+  它同时支持假数据（--demo）和真实流水线（麦克风 / --wav + 翻译）。
+
+  这是整个项目最终给人看的东西。老师上课时，屏幕上只有这个页面。
+
+  打开方式：先跑 python stage3_web.py --demo（假数据看界面），
+  或 python stage3_web.py（麦克风 + 真实翻译），然后浏览器访问
+      http://127.0.0.1:8765
+
+  ======================================================================
+  ★ 这个文件里唯一重要的一件事：rows 数组
+  ======================================================================
+  直觉写法是维护一个"当前行"指针：新句子来了就指向新行，译文来了就填进去。
+
+      let currentRow = null;                       // ❌ 错
+      ws.onmessage = m => {
+        if (m.event === "final_en") currentRow = newLine(m.en);
+        if (m.event === "final_zh") currentRow.zhEl.textContent = m.zh;
+      }
+
+  **这个写法必然会出错。** 因为翻译是并发线程做的（见阶段二 step7）：
+  第 1 句的翻译可能比第 2 句晚返回。等第 1 句的译文到达时，
+  `currentRow` 已经指向第 3 行了 —— 于是中文贴到了错行上。
+
+  真实症状有两种，都很隐蔽：
+    · 中文错位：第 1 句的译文出现在第 3 句下面
+    · 英文被吞：连续几条译文盖在同一行，前面的英文看起来"消失"了
+
+  正确做法：**每个事件都带着它属于哪句英文**（`en` 字段），
+  按 `en` 文本去 rows 数组里找它真正属于的那一行。
+
+      const rows = [];                             // ✅ 对
+      rows.push({ line, enEl, zhEl, en, finalEn, finalZh, isPartial });
+
+  这也是为什么服务端所有事件都带 `en` 字段，连 `zh_delta` 都带 ——
+  不是为了好看，是因为不这样就贴不对行。
+
+  ======================================================================
+  ★ 第一个坑的补充：**英文定稿不能按文本找行**
+  ======================================================================
+  上面说"按 en 找行"，但 `final_en` 是**唯一例外**：它必须复用
+  "最后一条还在变的行"（lastPendingRow），**不能**用 findRowByEn。
+  两个原因：
+
+    ① partial 的文本**不是**最终英文的前缀。实时识别和整段识别是
+       两次不同的推理，结果可能不一致（partial 显示 "We are st"，
+       定稿是 "We are studying gravity."）。按文本相等去找必然失败，
+       结果就是"半句一行、定稿又一行"，同一句占两行。
+    ② 老师说重复的话时（连着两次 "OK."），按文本找会命中**前面**
+       那一行 → 前一句的英文被后一句吞掉。屏幕上少了一行，
+       而且因为文本一样，看起来"完全正常"，极难发现。
+
+  这个 bug 是 verify_step9_logic.js 的"重复句"用例抓出来的 ——
+  内置的 ?selftest=1 只覆盖了"三句乱序"，盖不到重复句。
+  **教训：自测数据要覆盖边界，不能只覆盖主流程。**
+
+  ======================================================================
+  ★ 第二个坑：pending 样式忘了摘掉
+  ======================================================================
+  "还没定稿"的行半透明（.pending），读起来知道它还会变。
+  但定稿时必须 **remove** 掉这个 class，否则终版永远发暗，
+  看起来像是渲染坏了。见 finalize()。
+
+  ======================================================================
+  ★ 第三个坑：现场没有终端，出问题你看不见
+  ======================================================================
+  上课时你不会盯着命令行。所以页面上必须有个诊断条，
+  告诉你"到底有没有收到声音、是不是根本没被判定为语音"。
+  没有字幕的时候，这两种情况的处理方式完全不同：
+    · 没收到声音 → 检查麦克风/权限
+    · 收到声音但没判定为语音 → 调阈值
+  见 pollHealth()。
+
+  ======================================================================
+  ★ 第四个坑：页面自己重连
+  ======================================================================
+  服务重启、笔记本休眠、WiFi 抖动都会断连。不重连的话页面就永远是死的，
+  而且**看起来和"没人在讲话"一模一样**。见 connect() 里的退避重连。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>课堂同传</title>
+<style>
+  :root {
+    --bg: #14161a;
+    --fg: #e8eaed;
+    --en: #9cdcfe;
+    --dim: #6b7280;
+    --ok: #4ade80;
+    --bad: #f87171;
+    --warn: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: var(--bg); color: var(--fg);
+    font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  }
+  body { display: flex; flex-direction: column; }
+
+  /* ---------- 顶栏 ---------- */
+  #bar {
+    display: flex; align-items: center; gap: 14px;
+    padding: 10px 18px; background: #1b1e24;
+    border-bottom: 1px solid #2a2f38; flex: none;
+  }
+  button {
+    font-size: 17px; padding: 8px 22px; border-radius: 8px;
+    border: 1px solid #3a4150; background: #262c36; color: var(--fg);
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: #303845; }
+  button:disabled { opacity: .45; cursor: default; }
+  #btn { min-width: 110px; font-weight: 600; }
+
+  #dot {
+    width: 11px; height: 11px; border-radius: 50%;
+    background: var(--dim); flex: none;
+  }
+  #dot.on   { background: var(--ok); box-shadow: 0 0 9px var(--ok); }
+  #dot.busy { background: var(--warn); box-shadow: 0 0 9px var(--warn); }
+  #dot.err  { background: var(--bad); box-shadow: 0 0 9px var(--bad); }
+
+  #state { font-size: 16px; color: #b9c0cc; }
+  #stats { font-size: 14px; color: var(--dim); margin-left: auto; }
+  #err {
+    font-size: 15px; color: var(--bad); max-width: 42vw;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  /* ---------- 诊断条 ---------- */
+  #diag {
+    display: none; padding: 7px 18px; font-size: 14px;
+    background: #1b1e24; color: #8b93a1;
+    border-bottom: 1px solid #2a2f38; flex: none;
+    font-family: ui-monospace, Consolas, monospace;
+  }
+  #diag.show { display: block; }
+  #diag.bad  { color: var(--bad); background: #241a1c; }
+
+  /* ---------- 字幕区 ---------- */
+  #main { flex: 1; overflow-y: auto; padding: 26px 34px 60vh 34px; }
+  #empty { color: var(--dim); font-size: 21px; text-align: center; margin-top: 16vh; }
+
+  .line { margin: 0 0 26px 0; padding: 8px 14px; border-radius: 10px;
+          animation: fadein .28s ease-out; }
+  @keyframes fadein { from { opacity: 0; transform: translateY(7px); }
+                      to   { opacity: 1; transform: none; } }
+
+  .line .en { font-size: 32px; line-height: 1.32; color: var(--en); }
+  .line .zh { font-size: 34px; line-height: 1.42; color: var(--fg);
+              font-weight: 500; margin-top: 5px; }
+
+  /* 只有"还没定稿"的行才变暗。定稿后必须摘掉，否则终版永远是灰的。 */
+  .line.pending { opacity: .55; }
+  /* 最新一行给一点底色，方便视线跟随 */
+  .line.latest  { background: #1f2733; }
+
+  .line .zh.failed { color: var(--warn); font-size: 26px; font-weight: 400; }
+  .line .zh.noise  { color: var(--dim);  font-size: 24px; font-weight: 400; }
+
+  #jump {
+    position: fixed; right: 26px; bottom: 26px; display: none;
+    font-size: 15px; padding: 9px 18px; border-radius: 22px;
+    background: #2b3340; border: 1px solid #3f4859; color: var(--fg);
+    cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,.4);
+  }
+  #jump.show { display: block; }
+</style>
+</head>
+<body>
+
+<div id="bar">
+  <button id="btn">开始</button>
+  <button id="noteBtn">生成笔记</button>
+  <span id="dot"></span>
+  <span id="state">未连接</span>
+  <span id="err"></span>
+  <span id="stats"></span>
+</div>
+
+<div id="diag"></div>
+
+<div id="main">
+  <div id="empty">点「开始」后，英文与中文会显示在这里</div>
+</div>
+
+<button id="jump">↓ 回到最新</button>
+
+<script>
+"use strict";
+
+// ==========================================================================
+// 常量：必须和服务端约定一致
+// ==========================================================================
+const UNAVAILABLE = "[API 不可用，本句未翻译]";
+const NOISE_MARK  = "（识别不清，未翻译）";
+
+// ==========================================================================
+// 全局状态
+// ==========================================================================
+const rows = [];              // ★ 核心：每一句一行。见文件头说明。
+const counts = { lines: 0, finals: 0, partials: 0 };
+let ws = null;
+let reconnectDelay = 1000;    // 重连退避，从 1 秒开始翻倍
+let healthTimer = null;
+let autoScroll = true;        // 用户往上翻了就别再自动滚
+let latestLine = null;
+
+const mainEl  = document.getElementById("main");
+const emptyEl = document.getElementById("empty");
+const btnEl   = document.getElementById("btn");
+const noteBtn = document.getElementById("noteBtn");
+const dotEl   = document.getElementById("dot");
+const stateEl = document.getElementById("state");
+const statsEl = document.getElementById("stats");
+const errEl   = document.getElementById("err");
+const diagEl  = document.getElementById("diag");
+const jumpEl  = document.getElementById("jump");
+
+// ==========================================================================
+// 行的创建与查找
+// ==========================================================================
+
+/** 新建一行。返回 row 对象。 */
+function newLine(en) {
+  const line = document.createElement("div");
+  line.className = "line pending";       // 新行默认是"未定稿"
+
+  const enEl = document.createElement("div");
+  enEl.className = "en";
+  enEl.textContent = en;
+
+  const zhEl = document.createElement("div");
+  zhEl.className = "zh";
+
+  line.appendChild(enEl);
+  line.appendChild(zhEl);
+  mainEl.appendChild(line);
+
+  const row = { line, enEl, zhEl, en: en, finalEn: false, finalZh: false,
+                isPartial: true };
+  rows.push(row);
+
+  // 行数不设上限的话，两小时的课 DOM 会膨胀到几十万个节点，页面卡死。
+  // 这里只截断 rows 数组（不再参与匹配），DOM 保留（用户还能往上翻）。
+  if (rows.length > 400) rows.splice(0, rows.length - 400);
+
+  if (emptyEl) emptyEl.style.display = "none";
+  return row;
+}
+
+/** 找最后一条"还在变"的普通行，用于承接 partial 更新。 */
+function lastPendingRow() {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (r.isPartial && !r.finalEn) return r;
+  }
+  return null;
+}
+
+/**
+ * ★ 按英文文本找行 —— 整个文件最重要的函数。
+ *
+ * 为什么不能只用"最后一行"：
+ *   翻译是并发线程做的，译文到达顺序 ≠ 原句顺序。
+ *   `zh_delta` / `final_zh` 事件都带 `en` 字段，
+ *   我们靠它把译文贴回**它真正属于的那一行**。
+ *
+ * 匹配规则（三条，每条都有原因）：
+ *   1. FIFO 从前往后找 —— 课堂上有重复句子（"OK"、"Right"），
+ *      先出现的先匹配，保证顺序稳定。
+ *   2. 跳过已经定稿的行（finalZh）—— 防止两条译文盖在同一行，
+ *      那会让第一句的中文被第二句"吞掉"。
+ *   3. requireFinalEn=true 时，只匹配英文已定稿的行 ——
+ *      译文绝不会属于一个还在识别的半句。
+ *
+ * @param {string} en 事件里的英文原文
+ * @param {boolean} requireFinalEn 是否要求该行英文已定稿
+ */
+function findRowByEn(en, requireFinalEn) {
+  for (const r of rows) {
+    if (r.finalZh) continue;                       // 规则 2
+    if (requireFinalEn && !r.finalEn) continue;    // 规则 3
+    if (r.en !== en) continue;                     // 规则 1（FIFO 自然满足）
+    return r;
+  }
+  return null;
+}
+
+/** 定稿：摘掉所有"还会变"的样式。忘了这步终版会永远发暗。 */
+function finalize(line) {
+  line.classList.remove("pending", "latest");
+}
+
+/** 设成"最新一行"的底色，方便视线跟随。 */
+function markLatest(row) {
+  if (latestLine === row.line) return;
+  if (latestLine) latestLine.classList.remove("latest");
+  latestLine = row.line;
+  latestLine.classList.add("latest");
+}
+
+/** 译文样式：兜底占位和噪声标记用小字、不同颜色，一眼能区分。 */
+function styleZh(zhEl, text) {
+  zhEl.textContent = text;
+  zhEl.classList.remove("failed", "noise");
+  if (text === UNAVAILABLE) zhEl.classList.add("failed");
+  else if (text === NOISE_MARK) zhEl.classList.add("noise");
+}
+
+// ==========================================================================
+// 滚动
+// ==========================================================================
+
+function scroll() {
+  if (!autoScroll) return;
+  mainEl.scrollTop = mainEl.scrollHeight;
+}
+
+mainEl.addEventListener("scroll", () => {
+  const atBottom = mainEl.scrollHeight - mainEl.scrollTop - mainEl.clientHeight < 90;
+  autoScroll = atBottom;
+  jumpEl.classList.toggle("show", !atBottom);
+});
+jumpEl.onclick = () => {
+  autoScroll = true;
+  mainEl.scrollTop = mainEl.scrollHeight;
+  jumpEl.classList.remove("show");
+};
+
+// ==========================================================================
+// 事件分发 ★ 服务端协议的完整实现
+// ==========================================================================
+
+function handleMessage(m) {
+  switch (m.event) {
+
+    // ---- 过程态：正在识别的半句 ----
+    case "partial": {
+      counts.partials++;
+      // 复用最后一条还在变的行，没有就新建。
+      let row = lastPendingRow();
+      if (!row) {
+        row = newLine("");
+        // ⚠️ 占位行不算"一句"。这里减回来，否则统计比实际多。
+        counts.lines--;
+      }
+      row.enEl.textContent = m.en;
+      row.en = m.en;              // 半句也要更新 en，否则定稿时匹配不上
+      markLatest(row);
+      scroll();
+      break;
+    }
+
+    // ---- 英文定稿。★ 此时翻译可能还没开始 ----
+    case "final_en": {
+      counts.lines++;
+      counts.finals++;
+      // ★ 这里**不能**用 findRowByEn 去找！
+      //
+      // 两个原因：
+      // ① partial 的文本通常**不是**最终英文的前缀。
+      //    实时识别和整段识别是两次不同的推理，结果可能不一致
+      //    （partial 显示 "We are studying gr"，定稿是
+      //     "We are studying gravity."）。按文本相等去找，一定找不到，
+      //    结果就是"半句一行、定稿又一行"，同一句占两行。
+      // ② 老师说重复的话时（连着两次 "OK."），按文本找会命中**前面**
+      //    那一行，于是前一句的英文被后一句吞掉 —— 屏幕上少了一行，
+      //    而且因为文本一样，看起来"完全正常"，极难发现。
+      //    （这个 bug 是 verify_step9_logic.js 的重复句用例抓出来的。）
+      //
+      // 正确做法：英文是按时间顺序、一句接一句产出的，
+      // 所以应复用**最后一条还在变的行**（partial 刚更新的那行）；
+      // 没有这样的行（比如关闭了 partial）就新建一行。
+      let row = lastPendingRow();
+      if (!row) row = newLine(m.en);
+      row.enEl.textContent = m.en;
+      row.en = m.en;
+      row.isPartial = false;
+      row.finalEn = true;
+      markLatest(row);
+      scroll();
+      break;
+    }
+
+    // ---- 中文流式增量 ----
+    case "zh_delta": {
+      // ★ 先按"英文已定稿"找，找不到再放宽。
+      //   放宽是必要的：极端情况下 final_en 和 zh_delta 可能乱序到达。
+      const row = findRowByEn(m.en, true) || findRowByEn(m.en, false);
+      if (!row) break;
+      // 特判：上一句失败留下的占位文案，现在有真译文了要清掉，
+      //       否则会变成"[API 不可用…]量子力学"这种拼接怪。
+      if (row.zhEl.textContent === UNAVAILABLE ||
+          row.zhEl.textContent === NOISE_MARK) {
+        row.zhEl.textContent = "";
+        row.zhEl.classList.remove("failed", "noise");
+      }
+      row.zhEl.textContent += m.delta;
+      markLatest(row);
+      scroll();
+      break;
+    }
+
+    // ---- 中文定稿 ----
+    case "final_zh": {
+      const row = findRowByEn(m.en, true) || findRowByEn(m.en, false);
+      if (!row) break;
+      styleZh(row.zhEl, m.zh);
+      row.finalZh = true;
+      finalize(row.line);         // ★ 必须摘掉 pending
+      markLatest(row);
+      scroll();
+      break;
+    }
+
+    // ---- 状态 ----
+    case "status":
+      handleStatus(m);
+      break;
+
+    // 连上时服务端会直发一条没有 ts 的握手消息，同样是 status 事件
+    default:
+      console.debug("未识别的事件", m);
+  }
+  updateStats();
+}
+
+function handleStatus(m) {
+  const st = m.state;
+  dotEl.className = "";
+  errEl.textContent = "";
+
+  // ★ 按钮文案要跟服务端状态走。
+  //   原来它只在点击时变：点「开始」变「停止」就不管了。
+  //   于是演示跑完、或服务端被别人停掉之后，按钮还写着「停止」——
+  //   用户再点一下发出去的是 stop，界面毫无反应，看起来像按钮坏了。
+  if (st === "finished" || st === "stopped" || st === "idle" ||
+      st === "error" || st === "load_failed") {
+    btnEl.textContent = "开始";
+  } else if (st === "running" || st === "ready") {
+    btnEl.textContent = "停止";
+  }
+
+  if (st === "running") {
+    dotEl.classList.add("on");
+    stateEl.textContent = "识别中" + (m.model ? " · " + m.model : "");
+    startHealthPoll();
+  } else if (st === "loading") {
+    dotEl.classList.add("busy");
+    stateEl.textContent = "模型加载中（首次运行需下载）…";
+  } else if (st === "ready") {
+    dotEl.classList.add("on");
+    stateEl.textContent = "就绪";
+  } else if (st === "load_failed" || st === "error") {
+    dotEl.classList.add("err");
+    stateEl.textContent = "出错";
+    errEl.textContent = m.detail || "";
+    stopHealthPoll();
+  } else if (st === "overloaded") {
+    dotEl.classList.add("busy");
+    stateEl.textContent = "处理不过来，正在丢帧";
+  } else if (st === "finished") {
+    dotEl.className = "";
+    stateEl.textContent = "已结束";
+    stopHealthPoll();
+  } else {   // stopped / idle
+    dotEl.className = "";
+    stateEl.textContent = m.detail || "已停止";
+    stopHealthPoll();
+  }
+}
+
+function updateStats() {
+  statsEl.textContent =
+    `${counts.lines} 句 · ${counts.finals} 定稿 · ${counts.partials} 次半句`;
+}
+
+// ==========================================================================
+// 诊断：现场没有终端，出问题必须能在页面上看出来
+// ==========================================================================
+
+function startHealthPoll() {
+  if (healthTimer) return;
+  pollHealth();
+  healthTimer = setInterval(pollHealth, 5000);
+}
+
+function stopHealthPoll() {
+  if (healthTimer) { clearInterval(healthTimer); healthTimer = null; }
+  diagEl.classList.remove("show", "bad");
+}
+
+async function pollHealth() {
+  try {
+    const r = await fetch("/api/health");
+    const h = await r.json();
+    // ★ 服务端没有采集指标时（演示模式，或真实流水线还没起来），
+    //   宁可不显示诊断条，也不要拼出 "undefined 块 / undefineds" ——
+    //   那种字只会让人以为页面坏了，反而盖住了真正的信息。
+    if (!h || !h.capture) {
+      diagEl.classList.remove("show", "bad");
+      return;
+    }
+    const c = h.capture;
+
+    // 只关心一件事：**到底有没有收到声音**。
+    // 没有字幕时，"没收到声音"和"收到了但没判定为语音"处理方式完全不同。
+    const bad = (c.chunks === 0) || (c.peak < 0.001) ||
+                (c.vad_peak < c.vad_threshold);
+
+    diagEl.className = "show" + (bad ? " bad" : "");
+    diagEl.textContent =
+      `${c.input === "mic" ? "麦克风" : "内录"} · ${c.chunks} 块 / ${c.seconds}s · ` +
+      `音量 ${c.peak_dbfs}dB · VAD ${c.vad_peak}/${c.vad_threshold} · ` +
+      `切句 ${c.segments} · 增益 x${c.gain}` +
+      (bad ? "   ⚠️ 收不到声音或没判定为语音，请看终端" : "");
+  } catch (e) {
+    // 演示服务器可能没有这些字段，静默即可，不要打断字幕
+  }
+}
+
+// ==========================================================================
+// WebSocket：连接 + 退避重连
+// ==========================================================================
+
+function connect() {
+  // https 页面必须用 wss，否则浏览器会拦截混合内容
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+
+  ws.onopen = () => {
+    reconnectDelay = 1000;                 // 连上了就把退避重置
+    errEl.textContent = "";
+  };
+
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); }
+    catch (e) { console.warn("收到非法 JSON", ev.data); return; }
+    handleMessage(m);
+  };
+
+  ws.onerror = () => { /* onclose 一定会跟着触发，在那里处理 */ };
+
+  ws.onclose = () => {
+    dotEl.className = "err";
+    stateEl.textContent = "连接断开，正在重连…";
+    stopHealthPoll();
+    // ★ 指数退避，上限 15 秒。
+    //   不重连的话页面会永远静止，而且看起来和"没人在讲话"一模一样。
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+  };
+}
+
+// ==========================================================================
+// 按钮
+// ==========================================================================
+
+btnEl.onclick = () => {
+  // ★ 协议：client → server 是纯文本帧，就是 "start" / "stop" 两个词。
+  const starting = (btnEl.textContent === "开始");
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(starting ? "start" : "stop");
+  }
+  btnEl.textContent = starting ? "停止" : "开始";
+  // 防连点：4 秒内不允许再点，避免重复启动流水线
+  btnEl.disabled = true;
+  setTimeout(() => { btnEl.disabled = false; }, 4000);
+};
+
+noteBtn.onclick = async () => {
+  noteBtn.disabled = true;
+  const old = noteBtn.textContent;
+  noteBtn.textContent = "生成中…";
+  try {
+    const r = await fetch("/api/summary");
+    const j = await r.json();
+    if (j.error) { alert(j.error); return; }
+    // 直接当文件下载，不用弹窗 —— 课后笔记通常要存下来
+    const blob = new Blob([j.summary || ""], { type: "text/markdown;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "课堂笔记.md";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (e) {
+    alert("生成笔记失败：" + e);
+  } finally {
+    noteBtn.disabled = false;
+    noteBtn.textContent = old;
+  }
+};
+
+// ==========================================================================
+// 自测：不连服务器也能看出"乱序会怎样"
+// ==========================================================================
+// 打开 index.html?selftest=1 会本地造一批**故意乱序**的事件。
+// 用于在没有服务端的情况下验证 rows/findRowByEn 到底对不对。
+if (new URLSearchParams(location.search).has("selftest")) {
+  const EN = ["First sentence here.", "Second sentence here.",
+              "Third sentence here."];
+  const ZH = ["第一句。", "第二句。", "第三句。"];
+
+  // 关键：故意让第 1 句的译文**最后**到达
+  const script = [
+    { event: "final_en", en: EN[0] },
+    { event: "final_en", en: EN[1] },
+    { event: "final_en", en: EN[2] },
+    { event: "final_zh", en: EN[2], zh: ZH[2] },   // 第 3 句先回来
+    { event: "final_zh", en: EN[1], zh: ZH[1] },
+    { event: "final_zh", en: EN[0], zh: ZH[0] },   // 第 1 句最后回来
+  ];
+  let i = 0;
+  const timer = setInterval(() => {
+    if (i >= script.length) {
+      clearInterval(timer);
+      document.getElementById("state").textContent =
+        "自测完成：中文应与各自英文同行（乱序到达也不串行）";
+      return;
+    }
+    handleMessage(script[i++]);
+  }, 500);
+} else {
+  connect();
+}
+</script>
+</body>
+</html>

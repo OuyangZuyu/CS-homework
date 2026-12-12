@@ -1,0 +1,32 @@
+# 课堂同传 · 手写实现依赖
+# 下面括号里是我们实测通过的版本（Windows / Python 3.14.6），仅供参考，不强制。
+# 安装：pip install -r requirements.txt
+
+# ---- 核心功能 1：语音转文字 ----
+faster-whisper>=1.0.0        # 实测 1.2.1；底层 ctranslate2 4.8.2
+numpy>=1.24                  # 实测 2.5.2
+
+# ---- 核心功能 2：接入 API 翻译 ----
+openai>=1.30                 # 实测 3.19.2；OpenAI 兼容网关都用它
+
+# ---- 采集音频 ----
+sounddevice>=0.4.6           # 实测 0.5.6；无需额外安装 PortAudio（已内置）
+
+# ---- 可选：更好的断句（不装也能跑，用能量法）----
+silero-vad>=5.1              # 实测 6.2.3；onnx 模式需要 onnxruntime
+
+# ---- 可选：读 mp3/m4a 等非 wav 格式 ----
+# faster-whisper 自带 av 库（实测 18.1.0），一般不用额外装
+# soundfile                    # 只有读 flac/ogg 时才需要
+
+# ---- 核心功能 3：字幕界面（阶段三）----
+fastapi>=0.110               # 实测 0.141.1
+uvicorn>=0.27                # 实测 0.54.0
+websockets>=12               # 实测 17.1；uvicorn 跑 WebSocket 需要它
+
+# ---- 想 100% 复现我们的环境，就装这套精确版本 ----
+# 上面用 >= 是有意的：卡死上限（比如 <2）会让新小版本装不上，
+# 而依赖里的 bug 修复往往就在小版本里。只有要「照着文档一字不差复现」时才用下面这条：
+#   pip install faster-whisper==1.2.1 numpy==2.5.2 openai==3.19.2 sounddevice==0.5.6 \
+#               fastapi==0.141.1 uvicorn==0.54.0 websockets==17.1
+# 实测环境：Windows 11 + Python 3.14.6 + CPU（无 GPU）。
